@@ -37,9 +37,12 @@ class Policy:
             self.budget_details = {'mode':'legacy-pair-limit'}
             return
         prefix_bytes = 2*engine.system_cache.get_seq_length()*self.kv_bytes_per_token
+        # The immutable prefix snapshot and the FIFO's current state may coexist.
+        linear = getattr(engine.system_cache, 'linear_state', ())
+        linear_bytes = 2 * sum(x.untyped_storage().nbytes() for family in linear for x in family if x is not None)
         # Charge both frozen visual features and all three int64 MRoPE axes.
         short_bytes = self.config.short_pairs*n*(features.shape[-1]*features.element_size()+3*8)
-        fixed = (prefix_bytes+short_bytes+self.config.decoded_frame_reserve_bytes+
+        fixed = (prefix_bytes+linear_bytes+short_bytes+self.config.decoded_frame_reserve_bytes+
                  self.config.budget_metadata_reserve_bytes)
         pair_bytes=n*self.kv_bytes_per_token
         pair_metadata=192  # tuple, two timestamps, list slot and safety margin
@@ -48,7 +51,7 @@ class Policy:
             raise MemoryError('DSCache budget cannot hold prefix, recent features, reserved frame, and one historical pair')
         self.budget_details = {'mode':'total-persistent-plus-extra-static-bytes',
                               'limit_bytes':self.config.total_budget_bytes,
-                              'prefix_copies_bytes':prefix_bytes,'maximum_recent_features_and_positions_bytes':short_bytes,
+                              'prefix_copies_bytes':prefix_bytes,'linear_state_reserve_bytes':linear_bytes,'maximum_recent_features_and_positions_bytes':short_bytes,
                               'decoded_frame_reserve_bytes':self.config.decoded_frame_reserve_bytes,
                               'metadata_and_static_reserve_bytes':self.config.budget_metadata_reserve_bytes,
                               'historical_pair_tensor_bytes':pair_bytes,
@@ -80,7 +83,7 @@ class Policy:
         remove = count*self.tokens_per_pair
         self.cache = cache_from([(torch.cat((k[:,:,:prefix],k[:,:,prefix+remove:]),2),
                                  torch.cat((v[:,:,:prefix],v[:,:,prefix+remove:]),2))
-                                for k,v in pairs(self.cache)])
+                                for k,v in pairs(self.cache)], state_from=self.cache)
         del self.long_times[:count]
         self.evictions += count
 
