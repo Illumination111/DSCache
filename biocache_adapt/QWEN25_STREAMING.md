@@ -18,7 +18,7 @@ pip install -r biocache_adapt/requirements-qwen.txt
 python -m biocache_adapt.test_qwen_stream
 ```
 
-Tests run a randomly initialized tiny **real Qwen2.5-VL** on CPU. They exercise the native video encoder and decoder, method-specific compression/retrieval, query rollback, causal masks after retrieval, real PTS, odd tails, stream reset, option parsing, dialogue chronology, and storage-budget failures. CPU affinity and frozen weights are checked. Real 7B GPU execution and benchmark quality/latency validation remain pending; these tests establish execution and invariants.
+Tests run a randomly initialized tiny **real Qwen2.5-VL** on CPU. Set `DSCACHE_TEST_PROCESSOR` to a local Qwen2.5-VL processor directory (3B or 7B) if the default `/publicdata/model/Qwen2.5-VL-7B-Instruct` is unavailable; tests do not load checkpoint weights. They exercise the native video encoder and decoder, query rollback, real PTS, history reads, odd tails, stream reset, option parsing, dialogue chronology, and storage-budget failures. CPU affinity and frozen weights are checked. Real 7B GPU execution and benchmark quality/latency validation remain pending; these tests establish execution and invariants.
 
 ## Usage
 
@@ -35,7 +35,7 @@ report = adapter.close_stream()
 adapter.dispose()
 ```
 
-Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question`; optional `query_id`, `options`, `multiple`). Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos.
+Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question`; optional `query_id`, `prompt`, `options`, `multiple`). An explicit `prompt` takes precedence over fallback option formatting, which avoids re-adding a matching option label. Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos.
 
 ```bash
 python -m biocache_adapt.qwen_stream \
@@ -67,7 +67,11 @@ Defaults track native growth; they are **not equal-total-byte budgets**. Retriev
 
 ## Method integration
 
-Without a byte budget, the legacy defaults keep 4 recent temporal pairs as visual features and 16 historical pairs as long-term FIFO KV. The MemInStream driver instead derives historical capacity from the total-byte budget described in MEMINSTREAM.md. Each short-buffer eviction writes one pair to long-term KV. Each query freshly prefills recent features onto a private long-cache copy. The frozen vision encoder runs once per pair; recent features replace the original raw-frame short buffer. Pair counts differ from original single-frame CLI counts. Native source-position MRoPE replaces upstream global forward patches.
+Without a byte budget, the legacy defaults keep 4 recent temporal pairs as visual features and 16 historical pairs as long-term FIFO KV. The MemInStream driver instead derives historical capacity from the total-byte budget described in MEMINSTREAM.md. Each short-buffer eviction writes one pair to long-term KV. By default each query freshly prefills recent features onto a private copy of all retained history. The frozen vision encoder runs once per completed pair; recent features replace the original raw-frame short buffer. Pair counts differ from original single-frame CLI counts. Native source-position MRoPE replaces upstream global forward patches.
+
+For the Qwen2.5-VL-3B StreamingBench port, use `independent_recent=true`, `short_pairs=2`, `long_pairs=13`, `history_read_stride=2`, `max_pixels=153664`, and leave `total_budget_bytes` unset to use the 13-pair FIFO. Set the 3B model path and 16 generated tokens at the StreamingBench entry point. The two recent pairs (four raw frames) and any query-only padded tail are encoded from the system prefix without history. The question then attends to `[system prefix, sampled history, recent, optional padded tail]`. All keys keep their source MRoPE; the padded tail uses the same pixel cap. This is a fixed-source-position 3B port, not official continuous MRoPE or latest-frame upscaling.
+
+`history_read_stride` defaults to 1 (read every available pair). Optional `history_read_window_pairs` defaults to `None` (no additional window); a nonnegative value restricts reads to the most recent N retained pairs before applying the stride, with 0 disabling history reads. The read settings do not change archive capacity. For stride N, the port mirrors upstream `ls_N` pair selection: align complete groups of N pairs to the end of the read window and take the first pair in each group. Thus a full 13-pair archive with stride 2 reads zero-based indices 1, 3, 5, 7, 9 and 11. `adapter.policy.stats(adapter)` exposes the selected timestamps and token count with these options enabled.
 
 ## Validation limits
 

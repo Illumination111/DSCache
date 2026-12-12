@@ -4,17 +4,18 @@ Exercises the native vision encoder and decoder, GQA/MRoPE, compression,
 retrieval/quantization, repeated query isolation, and streaming tail handling.
 No 7B weights or benchmark data are required.
 """
-import copy
 import json
+import os
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
-from .qwen_stream import QwenStreamAdapter, StreamConfig, limit_cpu, pairs, parse_answer, storage_report, retrieval_cache
+from .qwen_stream import (QwenStreamAdapter, StreamConfig, clone_cache, limit_cpu, pairs,
+                          parse_answer, storage_report, retrieval_cache)
 
-MODEL = '/publicdata/model/Qwen2.5-VL-7B-Instruct'
+MODEL = os.environ.get('DSCACHE_TEST_PROCESSOR', '/publicdata/model/Qwen2.5-VL-7B-Instruct')
 
 
 def tensors(value):
@@ -112,7 +113,6 @@ class NativeQwenTests(unittest.TestCase):
                           'persistent_bytes': report['persistent'], 'status': 'passed'}))
 
     def test_meminstream_supplied_prompt_reaches_tokenizer_unchanged(self):
-        from unittest.mock import patch
         from .meminstream_prompts import build_request
         a=self.adapter
         request=build_request(dict(question='Which objects are visible?',query_time=0.,
@@ -124,6 +124,14 @@ class NativeQwenTests(unittest.TestCase):
         self.assertEqual(text.count('A. Apple'),1)
         self.assertEqual(text.count('Select all correct options.'),1)
         self.assertNotIn('Return only the correct option letter.',text)
+
+    def test_fallback_prompt_normalizes_only_matching_labels(self):
+        a = self.adapter
+        with patch.object(a.processor, 'tokenizer', wraps=a.processor.tokenizer) as tokenizer:
+            a.answer('Which objects?', options=['A. Apple', '(B) Bowl', 'C++', 'A. Dotted text'], multiple=True)
+        prompt = tokenizer.call_args.args[0]
+        self.assertIn('\nA. Apple\nB. Bowl\nC. C++\nD. A. Dotted text\n', prompt)
+        self.assertIn('Return all correct option letters, comma-separated.', prompt)
 
     def test_native_retrieval_mask_is_causal(self):
         a = self.adapter
@@ -204,7 +212,6 @@ class NativeQwenTests(unittest.TestCase):
         self.assertGreater(a.policy.capacity,2)
 
     def test_recent_prefill_matches_single_native_forward(self):
-        from .qwen_stream import clone_cache
         a=self.adapter
         a.config.short_pairs=3
         for i in range(6):a.push_frames([(float(i),Image.new('RGB',(56,56),(i*30,20,40)))])
@@ -212,11 +219,113 @@ class NativeQwenTests(unittest.TestCase):
         feats=torch.cat([x[0] for x in a.policy.short],1)
         positions=torch.cat([x[1] for x in a.policy.short],2)
         full=a.forward(feats,clone_cache(a.system_cache),positions).past_key_values
-        cached=a.policy.query_cache(a,None)
-        for (k1,v1),(k2,v2) in zip(pairs(full),pairs(cached)):
-            torch.testing.assert_close(k1,k2,rtol=1e-5,atol=1e-6)
-            torch.testing.assert_close(v1,v2,rtol=1e-5,atol=1e-6)
+        for independent in (False, True):
+            with self.subTest(independent=independent):
+                a.config.independent_recent = independent
+                cached = a.policy.query_cache(a, None)
+                for (k1, v1), (k2, v2) in zip(pairs(full), pairs(cached)):
+                    torch.testing.assert_close(k1, k2, rtol=1e-5, atol=1e-6)
+                    torch.testing.assert_close(v1, v2, rtol=1e-5, atol=1e-6)
         self.assertEqual(a.policy.cache.get_seq_length(),a.system_cache.get_seq_length())
+
+    def test_independent_recent_and_padded_tail_ignore_different_histories(self):
+        a = self.adapter
+        a.config.independent_recent = True
+        a.config.short_pairs = 2
+        a.config.long_pairs = 3
+        a.config.history_read_stride = 2
+        recent_results, history_results = [], []
+
+        for variant in (0, 1):
+            a.reset()
+            for i in range(13):
+                red = (13 * i + (80 * variant if i < 8 else 0)) % 255
+                a.push_frames([(float(i), Image.new('RGB', (112, 112), (red, 40, 190)))])
+            self.assertEqual(a.policy.long_times, [(2., 3.), (4., 5.), (6., 7.)])
+            self.assertEqual(a.policy.evictions, 1)
+            self.assertEqual(a.policy.stats(a)['history_read_pair_timestamps'], [(4., 5.)])
+            self.assertEqual([x[2] for x in a.policy.short], [(8., 9.), (10., 11.)])
+            pending = a.pending[0]
+            state = [t.clone() for t in tensors(a.persistent_state())]
+            prefix = a.system_cache.get_seq_length()
+            n = a.policy.tokens_per_pair
+
+            expected_recent = clone_cache(a.system_cache)
+            for features, positions, _ in a.policy.short:
+                expected_recent = a.forward(features, expected_recent, positions).past_key_values
+            features, positions, _ = a._prepare_pair([pending, pending])
+            self.assertEqual(features.shape[1], n)
+            self.assertTrue((positions[0] == a.video_origin + 24).all())
+            expected_recent = a.forward(features, expected_recent, positions).past_key_values
+            selected = []
+            original_query_cache = a.policy.query_cache
+
+            def capture_query_cache(*args, **kwargs):
+                cache = original_query_cache(*args, **kwargs)
+                self.assertEqual(cache.get_seq_length(), prefix + 4 * n)
+                selected.append(clone_cache(cache))
+                return cache
+
+            with patch.object(a.policy, 'query_cache', side_effect=capture_query_cache):
+                answers = [a.answer('What is in the latest frame?', query_time=12.) for _ in range(2)]
+            self.assertEqual(*answers)
+            self.assertIs(a.pending[0], pending)
+            after = list(tensors(a.persistent_state()))
+            self.assertEqual(len(state), len(after))
+            for before, current in zip(state, after):
+                torch.testing.assert_close(current, before, rtol=0, atol=0)
+
+            history, recent = [], []
+            for actual, replay, system, archived, local in zip(
+                    tensors(selected[0]), tensors(selected[1]), tensors(a.system_cache),
+                    tensors(a.policy.cache), tensors(expected_recent)):
+                torch.testing.assert_close(actual, replay, rtol=0, atol=0)
+                torch.testing.assert_close(actual[:, :, :prefix], system, rtol=0, atol=0)
+                history.append(actual[:, :, prefix:prefix + n])
+                recent.append(actual[:, :, prefix + n:])
+                torch.testing.assert_close(history[-1], archived[:, :, prefix + n:prefix + 2 * n], rtol=0, atol=0)
+                torch.testing.assert_close(recent[-1], local[:, :, prefix:], rtol=0, atol=0)
+            history_results.append(history)
+            recent_results.append(recent)
+
+            a.push_frames([(13., Image.new('RGB', (112, 112)))])
+            self.assertEqual(a.pending, [])
+            self.assertEqual(a.policy.short[-1][2], (12., 13.))
+
+        self.assertTrue(any(not torch.equal(x, y) for x, y in zip(*history_results)))
+        for x, y in zip(*recent_results):
+            torch.testing.assert_close(x, y, rtol=0, atol=0)
+
+    def test_history_stride_and_read_window_do_not_change_archive(self):
+        a = self.adapter
+        a.config.long_pairs = 6
+        a.config.history_read_stride = 2
+        for i in range(12):
+            a.push_frames([(float(i), Image.new('RGB', (56, 56)))])
+            if i < 5:
+                self.assertEqual(a.policy.stats(a)['history_read_pairs'], 0)
+        self.assertEqual(a.policy.stats(a)['history_read_pair_timestamps'], [(2., 3.), (6., 7.)])
+        prefix = a.system_cache.get_seq_length()
+        n = a.policy.tokens_per_pair
+        a.config.history_read_window_pairs = 4
+        self.assertEqual(a.policy.stats(a)['history_read_pair_timestamps'], [(2., 3.), (6., 7.)])
+        a.config.history_read_window_pairs = 3
+        self.assertEqual(a.policy.stats(a)['history_read_pair_timestamps'], [(6., 7.)])
+        self.assertEqual(a.policy.query_cache(a, None).get_seq_length(), prefix + 2 * n)
+        a.config.history_read_window_pairs = 0
+        self.assertEqual(a.policy.query_cache(a, None).get_seq_length(), prefix + n)
+        self.assertEqual(a.policy.cache.get_seq_length(), prefix + 5 * n)
+        self.assertEqual(a.policy.evictions, 0)
+
+    def test_history_read_config_validation(self):
+        default = StreamConfig()
+        self.assertFalse(default.independent_recent)
+        self.assertEqual(default.history_read_stride, 1)
+        self.assertIsNone(default.history_read_window_pairs)
+        for invalid in ({'independent_recent': 'false'}, {'history_read_stride': 0},
+                        {'history_read_stride': 1.5}, {'history_read_window_pairs': -1}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                StreamConfig(**invalid)
 
     def test_accounting_releases_references_without_gc(self):
         import weakref,gc

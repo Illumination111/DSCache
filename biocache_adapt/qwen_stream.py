@@ -49,6 +49,9 @@ class StreamConfig:
     granularity_topks: tuple = (12, 3, 1)
     scatter_ratio: float = .2
     retrieval_ratio: float = .5
+    independent_recent: bool = False
+    history_read_stride: int = 1
+    history_read_window_pairs: int | None = None
 
     def __post_init__(self):
         for name in ('max_pixels', 'max_new_tokens', 'cpu_threads', 'cache_tokens',
@@ -71,6 +74,13 @@ class StreamConfig:
             raise ValueError('recent_tokens and short_pairs must be nonnegative')
         if not (len(self.granularities) == len(self.keep_ratios) == len(self.granularity_topks)):
             raise ValueError('MuKV scale configuration lengths differ')
+        if type(self.independent_recent) is not bool:
+            raise ValueError('independent_recent must be a boolean')
+        if type(self.history_read_stride) is not int or self.history_read_stride < 1:
+            raise ValueError('history_read_stride must be a positive integer')
+        window = self.history_read_window_pairs
+        if window is not None and (type(window) is not int or window < 0):
+            raise ValueError('history_read_window_pairs must be a nonnegative integer or None')
 
 
 def limit_cpu(n=2):
@@ -204,6 +214,15 @@ def parse_answer(text, options=None, multiple=False):
     return {'text': text, 'valid': valid, 'indices': indices if valid else []}
 
 
+def _format_option(index, option):
+    letter = chr(65 + index)
+    label = re.escape(letter)
+    # Strip only a matching, delimited label in fallback prompts. Option
+    # contents and explicit benchmark prompts must not be reinterpreted.
+    prefix = rf'^[ \t]*(?:{label}[.)、:：]|\({label}\))[ \t]+(?=\S)'
+    return f'{letter}. {re.sub(prefix, "", str(option), count=1)}'
+
+
 class QwenStreamAdapter:
     """Question-independent prefill, explicit MRoPE and rollback-only queries."""
     def __init__(self, model, processor, config=None, policy=None):
@@ -235,6 +254,9 @@ class QwenStreamAdapter:
         limit_cpu(config.cpu_threads)
         kind = json.loads((Path(config.model_path) / 'config.json').read_text())['model_type']
         if kind != 'qwen2_5_vl':
+            if (config.independent_recent or config.history_read_stride != 1
+                    or config.history_read_window_pairs is not None):
+                raise ValueError('DSCache query read options require Qwen2.5-VL')
             from .vlm_backbones import load_backbone
             return load_backbone(cls, config, kind)
         dtype = torch.float32 if config.device == 'cpu' else torch.bfloat16
@@ -487,17 +509,24 @@ class QwenStreamAdapter:
             raise ValueError('prompt must be nonempty text')
         prompt = query if supplied_prompt is None else supplied_prompt
         if options and supplied_prompt is None:
-            prompt += '\n' + '\n'.join(f'{chr(65+i)}. {option}' for i, option in enumerate(options))
+            prompt += '\n' + '\n'.join(_format_option(i, option) for i, option in enumerate(options))
             prompt += '\nReturn ' + ('all correct option letters, comma-separated.' if multiple else 'only the correct option letter.')
         ids = self.processor.tokenizer(self._question_prompt(prompt),
                                        return_tensors='pt', add_special_tokens=False)['input_ids'].to(self.device)
         embeddings = self.embedding(ids)
         if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
         start = time.perf_counter()
-        cache = self.policy.query_cache(self, embeddings)
-        self._active_query_cache = cache
         position = self.next_position
-        if self.pending:
+        if self.config.independent_recent and self.pending:
+            # Include the private padded frame in the independent branch
+            # before history is attached; it can attend to recent pairs only.
+            features, pos, _ = self._prepare_pair([self.pending[0], self.pending[0]])
+            cache = self.policy.query_cache(self, embeddings, tail=(features, pos))
+            position = max(position, int(pos.max()) + 1)
+        else:
+            cache = self.policy.query_cache(self, embeddings)
+        self._active_query_cache = cache
+        if self.pending and not self.config.independent_recent:
             # Temporary repeat of the last *visible* frame, never committed to history.
             features, pos, _ = self._prepare_pair([self.pending[0], self.pending[0]])
             if hasattr(cache, 'stream_selector'):

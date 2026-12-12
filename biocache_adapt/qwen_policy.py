@@ -1,7 +1,7 @@
 """DSCache Qwen port: on-demand recent prefill + byte-bounded FIFO past KV.
 
-Source-position native MRoPE is an explicit porting choice. This does not claim
-parity with the upstream position-agnostic encoding and optional ls_N sampling.
+Native MRoPE stays at source positions, including when recent KV is encoded
+independently and the query reads a strided subset of archived KV.
 """
 import torch
 from .qwen_stream import clone_cache, cache_from, pairs
@@ -87,16 +87,65 @@ class Policy:
         del self.long_times[:count]
         self.evictions += count
 
-    def query_cache(self, engine, embeddings):
-        # Isolated copy: current question KV can never enter persistent history.
-        cache = clone_cache(self.cache)
+    def _history_read_indices(self):
+        stop = len(self.long_times)
+        stride = self.config.history_read_stride
+        window = self.config.history_read_window_pairs
+        start = 0 if window is None else max(0, stop - window)
+        count = stop - start
+        if count < stride:
+            return range(stop, stop)
+        # Match upstream ls_N: take the first pair from each complete group
+        # of N, aligning groups to the recent edge of the history window.
+        return range(start + count % stride, stop, stride)
+
+    def _merge_history(self, engine, recent, selected):
+        if not selected:
+            return recent
+        prefix = engine.system_cache.get_seq_length()
+        n = self.tokens_per_pair
+        if selected.step == 1:
+            def read(tensor):
+                return tensor[:, :, prefix + selected.start * n:prefix + selected.stop * n]
+        else:
+            blocks = torch.arange(selected.start, selected.stop, selected.step, device=engine.device)
+            tokens = (prefix + blocks[:, None] * n + torch.arange(n, device=engine.device)).flatten()
+
+            def read(tensor):
+                return tensor.index_select(2, tokens)
+
+        def merge(current, archived):
+            # Reuse the sole system prefix from `recent`. Keys are already
+            # rotated at their source coordinates; concatenation changes no K/V.
+            return torch.cat((current[:, :, :prefix], read(archived), current[:, :, prefix:]), dim=2)
+
+        return cache_from([(merge(k, hk), merge(v, hv))
+                           for (k, v), (hk, hv) in zip(pairs(recent), pairs(self.cache))],
+                          state_from=recent)
+
+    def query_cache(self, engine, embeddings, *, tail=None):
+        selected = self._history_read_indices()
+        independent = self.config.independent_recent
+        if not independent and len(selected) == len(self.long_times):
+            cache = clone_cache(self.cache)
+        else:
+            cache = clone_cache(engine.system_cache)
+            if not independent:
+                cache = self._merge_history(engine, cache, selected)
+
         for features,positions,_ in self.short:
             cache = engine.forward(features,cache,positions).past_key_values
+        if tail is not None:
+            features, positions = tail
+            cache = engine.forward(features, cache, positions).past_key_values
+        if independent:
+            cache = self._merge_history(engine, cache, selected)
         return cache
 
     def stats(self, engine):
         spans = self.long_times+[x[2] for x in self.short]
-        return {'long_capacity_pairs':self.capacity,'long_pairs':len(self.long_times),
+        selected = self._history_read_indices()
+        stats = {'long_capacity_pairs':self.capacity,'long_pairs':len(self.long_times),
                 'short_pairs':len(self.short),'tokens_per_pair':self.tokens_per_pair,
                 'long_visual_tokens':len(self.long_times)*(self.tokens_per_pair or 0),
                 'short_feature_tokens':sum(x[0].shape[1] for x in self.short),
@@ -105,6 +154,12 @@ class Policy:
                 'newest_retained_timestamp':spans[-1][1] if spans else None,
                 'retained_time_span_seconds':spans[-1][1]-spans[0][0] if spans else 0.,
                 'kv_bytes_per_token':self.kv_bytes_per_token,'budget':dict(self.budget_details)}
+        if (self.config.independent_recent or self.config.history_read_stride != 1
+                or self.config.history_read_window_pairs is not None):
+            stats.update(history_read_pairs=len(selected),
+                         history_read_pair_timestamps=[self.long_times[i] for i in selected],
+                         history_read_visual_tokens=len(selected)*(self.tokens_per_pair or 0))
+        return stats
 
     def state(self):
         return {'long_cache':self.cache,'short_visual_features_and_positions':self.short,
