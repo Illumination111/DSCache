@@ -52,6 +52,8 @@ class StreamConfig:
     independent_recent: bool = False
     history_read_stride: int = 1
     history_read_window_pairs: int | None = None
+    latest_frame_scale: float = 1.0
+    continuous_mrope: bool = False
 
     def __post_init__(self):
         for name in ('max_pixels', 'max_new_tokens', 'cpu_threads', 'cache_tokens',
@@ -81,6 +83,13 @@ class StreamConfig:
         window = self.history_read_window_pairs
         if window is not None and (type(window) is not int or window < 0):
             raise ValueError('history_read_window_pairs must be a nonnegative integer or None')
+        scale = self.latest_frame_scale
+        if type(scale) not in (int, float) or not math.isfinite(scale) or scale < 1:
+            raise ValueError('latest_frame_scale must be a finite number >= 1')
+        if type(self.continuous_mrope) is not bool:
+            raise ValueError('continuous_mrope must be a boolean')
+        if (scale > 1 or self.continuous_mrope) and not self.independent_recent:
+            raise ValueError('latest_frame_scale and continuous_mrope require independent_recent=True')
 
 
 def limit_cpu(n=2):
@@ -149,6 +158,41 @@ def concat_cache(caches):
 def slice_cache(cache, start, stop=None):
     # Clone slices: a view must not retain an unreported full history allocation.
     return cache_from([(k[:, :, start:stop].clone(), v[:, :, start:stop].clone()) for k, v in pairs(cache)], state_from=cache)
+
+
+def mrope_factors(rotary, reference, positions, sections):
+    """Pack Qwen's three axes into the head dimension, for unrepeated GQA K."""
+    cos, sin = rotary(reference, positions)
+    return tuple(torch.cat([part[i % 3] for i, part in enumerate(x.split(sections * 2, dim=-1))],
+                           dim=-1).unsqueeze(1) for x in (cos, sin))
+
+
+def rotate_raw_key(keys, factors):
+    from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import rotate_half
+    cos, sin = factors
+    if keys.ndim != 4 or cos.shape != (keys.shape[0], 1, *keys.shape[2:]) or sin.shape != cos.shape:
+        raise ValueError('raw K and MRoPE positions must agree in batch, length, and head dimension')
+    return keys * cos + rotate_half(keys) * sin
+
+
+class _RawPrefillCache(DynamicCache):
+    """Store projection K/V but serve a rotated K view to native attention."""
+    def __init__(self, past, factors):
+        super().__init__()
+        self.layers = [copy.copy(layer) for layer in past.layers]
+        self.factors = factors
+        self.projected = {}
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        # Native attention already rotated the *new* K. Retrieve its original
+        # projection without recomputing it or inverting the BF16 rotation.
+        raw = self.projected.pop(layer_idx).reshape(
+            key_states.shape[0], key_states.shape[2], key_states.shape[1], key_states.shape[3]).transpose(1, 2)
+        if self.factors is not None:
+            past = rotate_raw_key(self.layers[layer_idx].keys, self.factors)
+            key_states = torch.cat((past, key_states), dim=2)
+        _, values = super().update(raw, value_states, layer_idx, cache_kwargs)
+        return key_states, values
 
 
 def storage_report(tree):
@@ -237,9 +281,15 @@ class QwenStreamAdapter:
         self.text_model = model.model.language_model
         self.output_head = model.lm_head
         self.embedding = model.get_input_embeddings()
+        from .qwen_policy import Policy
         if policy is None:
-            from .qwen_policy import Policy
             policy = Policy(self.config)
+        if (self.config.latest_frame_scale > 1 or self.config.continuous_mrope) and not isinstance(policy, Policy):
+            raise ValueError('latest_frame_scale and continuous_mrope require the native DSCache policy')
+        if self.config.latest_frame_scale > 1 and model.config.vision_config.temporal_patch_size != 2:
+            raise ValueError('latest_frame_scale requires Qwen temporal patches of two RGB frames')
+        if self.config.continuous_mrope and self.text_model.rotary_emb.rope_type != 'default':
+            raise ValueError('continuous_mrope requires Qwen default (fixed-frequency) MRoPE')
         self.policy = policy
         self.stream_id = None
         self._capture = False
@@ -255,7 +305,8 @@ class QwenStreamAdapter:
         kind = json.loads((Path(config.model_path) / 'config.json').read_text())['model_type']
         if kind != 'qwen2_5_vl':
             if (config.independent_recent or config.history_read_stride != 1
-                    or config.history_read_window_pairs is not None):
+                    or config.history_read_window_pairs is not None
+                    or config.latest_frame_scale > 1 or config.continuous_mrope):
                 raise ValueError('DSCache query read options require Qwen2.5-VL')
             from .vlm_backbones import load_backbone
             return load_backbone(cls, config, kind)
@@ -345,7 +396,11 @@ class QwenStreamAdapter:
             '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n<|vision_start|>',
             return_tensors='pt', add_special_tokens=False)['input_ids'].to(self.device)
         pos = torch.arange(ids.shape[-1], device=self.device).view(1, 1, -1).expand(3, 1, -1)
-        self.system_cache = self.forward(self.embedding(ids), DynamicCache(), pos).past_key_values
+        embeddings = self.embedding(ids)
+        if self.config.continuous_mrope:
+            self.system_cache = self.forward_raw(embeddings, DynamicCache(), pos)
+        else:
+            self.system_cache = self.forward(embeddings, DynamicCache(), pos).past_key_values
         self.next_position = self.video_origin = ids.shape[-1]
         self.policy.initialize(self)
         self._initialized = True
@@ -365,6 +420,70 @@ class QwenStreamAdapter:
             self._capture = False
             self.model.config.text_config._attn_implementation = previous
 
+    def _mrope_factors(self, reference, positions):
+        return mrope_factors(self.text_model.rotary_emb, reference, positions,
+                             self.model.config.text_config.rope_scaling['mrope_section'])
+
+    @torch.inference_mode()
+    def forward_raw(self, embeddings, cache, positions):
+        """Native causal prefill with a read-only input cache of unrotated K/V."""
+        past = cache.get_seq_length()
+        if positions.shape != (3, embeddings.shape[0], past + embeddings.shape[1]):
+            raise ValueError('continuous MRoPE positions must cover past and new input')
+        factors = self._mrope_factors(embeddings, positions[:, :, :past]) if past else None
+        work = _RawPrefillCache(cache, factors)
+        hooks = []
+        try:
+            for idx, layer in enumerate(self.text_model.layers):
+                def capture(_module, _args, output, idx=idx):
+                    work.projected[idx] = output
+                hooks.append(layer.self_attn.k_proj.register_forward_hook(capture))
+            self.forward(embeddings, work, positions[:, :, past:])
+        finally:
+            for hook in hooks:
+                hook.remove()
+        raw = DynamicCache()
+        raw.layers = work.layers
+        return raw
+
+    @torch.inference_mode()
+    def rotate_query_cache(self, raw, positions):
+        """The text decoder consumes native post-RoPE K and the original V."""
+        factors = self._mrope_factors(self.embedding.weight, positions)
+        cache = DynamicCache()
+        for layer in raw.layers:
+            rotated = copy.copy(layer)
+            rotated.keys = rotate_raw_key(layer.keys, factors)
+            # DynamicLayer.update concatenates V, so its original storage is read-only.
+            cache.layers.append(rotated)
+        return cache
+
+    def continuous_positions(self, ordinary_grids, latest_grid=None):
+        """DSCache's contiguous video pad run, with a separate final grid."""
+        merge = self.model.config.vision_config.spatial_merge_size
+        step = self.model.config.vision_config.tokens_per_second
+        grids = []
+        for t, h, w in ordinary_grids:
+            if grids and grids[-1][1:] == (h, w):
+                grids[-1] = (grids[-1][0] + t, h, w)
+            else:
+                grids.append((t, h, w))
+        if latest_grid is not None:
+            # Even a source-clamped latest image has its own video grid in DSCache.
+            grids.append(latest_grid)
+        base = self.video_origin
+        chunks = [torch.arange(base, device=self.device).view(1, 1, -1).expand(3, 1, -1)]
+        for t, h, w in grids:
+            if min(t, h, w) <= 0 or h % merge or w % merge:
+                raise ValueError('invalid Qwen video grid for continuous MRoPE')
+            h, w = h // merge, w // merge
+            time = (torch.arange(t, device=self.device) * step).long().view(t, 1, 1).expand(t, h, w)
+            height = torch.arange(h, device=self.device).view(1, h, 1).expand(t, h, w)
+            width = torch.arange(w, device=self.device).view(1, 1, w).expand(t, h, w)
+            chunks.append(torch.stack((time, height, width)).reshape(3, 1, -1) + base)
+            base += max(int((t - 1) * step), h - 1, w - 1) + 1
+        return torch.cat(chunks, 2), base
+
     @staticmethod
     def _unpack(item):
         if isinstance(item, dict):
@@ -376,6 +495,8 @@ class QwenStreamAdapter:
     def push_frames(self, frames, visible_until=None):
         if self.stream_id is None:
             raise RuntimeError('open_stream first')
+        if visible_until is not None and not math.isfinite(visible_until):
+            raise ValueError('visible_until must be finite')
         for item in frames:
             stamp, frame = self._unpack(item)
             if not math.isfinite(stamp) or stamp < 0:
@@ -403,20 +524,28 @@ class QwenStreamAdapter:
                     frame = np.rint(frame * 255).astype(np.uint8)
                 else:
                     raise ValueError('frames require uint8 RGB or float RGB in [0, 1]')
-            self.pending.append((stamp, frame))
+            if self.config.latest_frame_scale > 1:
+                # The raw window owns the frame; don't also queue/encode the
+                # latest frame as an ordinary pair on the query path.
+                self.policy.ingest_raw(self, (stamp, frame))
+            else:
+                self.pending.append((stamp, frame))
             self.last_timestamp = stamp
             self.frames_seen += 1
             if len(self.pending) == 2:
-                features, positions, grid = self._prepare_pair(self.pending)
-                if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
-                start = time.perf_counter()
-                self.policy.ingest(self, features, positions, grid)
-                if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
-                self.timings['prefill'] += time.perf_counter() - start
-                self.next_position = max(self.next_position, int(positions.max()) + 1)
+                self._prefill_pair(self.pending, self.policy.ingest)
                 self.pending.clear()
             self._check_budget()
         return {'frames': self.frames_seen, 'pending': len(self.pending)}
+
+    def _prefill_pair(self, frames, ingest):
+        features, positions, grid = self._prepare_pair(frames)
+        if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
+        start = time.perf_counter()
+        ingest(self, features, positions, grid)
+        if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
+        self.timings['prefill'] += time.perf_counter() - start
+        self.next_position = max(self.next_position, int(positions.max()) + 1)
 
     def prefill_until(self, timestamp, frames=()):
         self.push_frames(frames, visible_until=timestamp)
@@ -437,9 +566,15 @@ class QwenStreamAdapter:
 
     @torch.inference_mode()
     def _prepare_pair(self, frames):
+        features, grid = self._encode_video(frames)
+        return features, self._source_positions(frames, grid, features.shape[1]), grid
+
+    @torch.inference_mode()
+    def _encode_video(self, frames, *, pixel_scale=1.):
         from PIL import Image
         import numpy as np
         converted = []
+        pixel_target = self.config.max_pixels * pixel_scale * pixel_scale
         for _, frame in frames:
             if isinstance(frame, torch.Tensor):
                 frame = frame.detach().cpu().numpy()
@@ -448,12 +583,12 @@ class QwenStreamAdapter:
             frame = frame if isinstance(frame, Image.Image) else Image.fromarray(np.asarray(frame, dtype=np.uint8))
             frame = frame.convert('RGB')
             w, h = frame.size
-            scale = min(1., math.sqrt(self.config.max_pixels / (w * h)))
+            scale = min(1., math.sqrt(pixel_target / (w * h)))
             target = (max(28, int(w * scale) // 28 * 28), max(28, int(h * scale) // 28 * 28))
-            if target[0] * target[1] > self.config.max_pixels:
+            if target[0] * target[1] > pixel_target:
                 raise ValueError('max_pixels too small for image aspect ratio')
             converted.append(frame.resize(target))
-        if converted[0].size != converted[1].size:
+        if any(image.size != converted[0].size for image in converted[1:]):
             raise ValueError('a video must keep a constant decoded frame size')
         if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
         start = time.perf_counter()
@@ -462,20 +597,30 @@ class QwenStreamAdapter:
         grid = batch['video_grid_thw'].to(self.device)
         pixels = batch['pixel_values_videos'].to(device=self.device, dtype=self.model.dtype)
         features = torch.cat(self.model.model.get_video_features(pixels, grid), 0).unsqueeze(0)
+        if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
+        self.timings['vision'] += time.perf_counter() - start
+        prepared = storage_report([pixels, features, grid])
+        # A corresponding int64 three-axis tensor is built after encoding.
+        self._workspace_peaks['prepared_vision_tensors'] = max(
+            self._workspace_peaks['prepared_vision_tensors'],
+            prepared['cpu'] + prepared['cuda'] + features.shape[1] * 3 * 8)
+        return features, grid
+
+    def _source_positions(self, frames, grid, num_tokens):
         # Native spatial MRoPE, with the temporal coordinate from real sampled PTS.
         cfg = self.model.config
-        ids = torch.tensor([[cfg.vision_start_token_id] + [cfg.video_token_id] * features.shape[1] +
+        ids = torch.tensor([[cfg.vision_start_token_id] + [cfg.video_token_id] * num_tokens +
                             [cfg.vision_end_token_id]], device=self.device)
         positions, _ = self.model.model.get_rope_index(ids, video_grid_thw=grid)
         positions = positions[:, :, 1:-1] - 1 + self.video_origin
-        tokens_per_second = getattr(self.model.config.vision_config, 'tokens_per_second', 2)
-        positions[0] = self.video_origin + round(frames[0][0] * tokens_per_second)
-        if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
-        self.timings['vision'] += time.perf_counter() - start
-        prepared = storage_report([pixels, features, positions, grid])
-        self._workspace_peaks['prepared_vision_tensors'] = max(
-            self._workspace_peaks['prepared_vision_tensors'], prepared['cpu'] + prepared['cuda'])
-        return features, positions, grid
+        tokens_per_second = getattr(cfg.vision_config, 'tokens_per_second', 2)
+        patch = cfg.vision_config.temporal_patch_size
+        starts = [self.video_origin + round(stamp * tokens_per_second) for stamp, _ in frames[::patch]]
+        if len(starts) == 1:
+            positions[0] = starts[0]
+        else:
+            positions[0, 0] = torch.tensor(starts, device=self.device).repeat_interleave(num_tokens // len(starts))
+        return positions
 
     def _question_prompt(self, prompt):
         prefix = '<|vision_end|>\n'
@@ -499,6 +644,8 @@ class QwenStreamAdapter:
             query = getter('question')
         if query_time is None:
             query_time = self.last_timestamp if self.last_timestamp is not None else 0.
+        if not math.isfinite(query_time):
+            raise ValueError('query_time must be finite')
         if self.last_timestamp is not None and self.last_timestamp > query_time:
             raise ValueError('history contains frames beyond query time')
         if not isinstance(query, str) or not query.strip():
@@ -516,8 +663,27 @@ class QwenStreamAdapter:
         embeddings = self.embedding(ids)
         if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
         start = time.perf_counter()
+        diagnostics = {}
+        try:
+            generated = self._decode_query(embeddings, diagnostics)
+        finally:
+            self._active_query_cache = None
+            if hasattr(self.policy, 'finish_query'):
+                self.policy.finish_query()
+            self._queries.clear()
+        if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
+        self.timings['query'] += time.perf_counter() - start
+        self._check_budget()
+        text = self.processor.tokenizer.decode(generated, skip_special_tokens=True)
+        self.last_answer = {'text': text, 'token_ids': generated, 'query_time': query_time,
+                            'parsed': parse_answer(text, options, multiple), **diagnostics}
+        return text
+
+    def _decode_query(self, embeddings, diagnostics):
         position = self.next_position
-        if self.config.independent_recent and self.pending:
+        if self.config.latest_frame_scale > 1 or self.config.continuous_mrope:
+            cache, position = self.policy.query_context(self, diagnostics=diagnostics)
+        elif self.config.independent_recent and self.pending:
             # Include the private padded frame in the independent branch
             # before history is attached; it can attend to recent pairs only.
             features, pos, _ = self._prepare_pair([self.pending[0], self.pending[0]])
@@ -537,7 +703,7 @@ class QwenStreamAdapter:
             else:
                 cache = self.forward(features, cache, pos).past_key_values
             position = max(position, int(pos.max()) + 1)
-        positions = torch.arange(position, position + ids.shape[-1], device=self.device).view(1, 1, -1).expand(3, 1, -1)
+        positions = torch.arange(position, position + embeddings.shape[1], device=self.device).view(1, 1, -1).expand(3, 1, -1)
         if hasattr(getattr(cache, "stream_extra_tail", None), "linear_state"):
             cache.linear_state = cache.stream_extra_tail.linear_state
         out = self.forward(embeddings, cache, positions)
@@ -557,17 +723,7 @@ class QwenStreamAdapter:
         self._active_query_cache = out.past_key_values
         query_bytes = storage_report(self._active_query_cache)
         self._workspace_peaks['query_kv'] = max(self._workspace_peaks['query_kv'], query_bytes['cpu'] + query_bytes['cuda'])
-        self._active_query_cache = None
-        if self.device.type == 'cuda': torch.cuda.synchronize(self.device)
-        self.timings['query'] += time.perf_counter() - start
-        if hasattr(self.policy, 'finish_query'):
-            self.policy.finish_query()
-        self._queries.clear()
-        self._check_budget()
-        text = self.processor.tokenizer.decode(generated, skip_special_tokens=True)
-        self.last_answer = {'text': text, 'token_ids': generated, 'query_time': query_time,
-                            'parsed': parse_answer(text, options, multiple)}
-        return text
+        return generated
 
     query = answer
 

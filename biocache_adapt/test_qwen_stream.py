@@ -7,13 +7,14 @@ No 7B weights or benchmark data are required.
 import json
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
 from .qwen_stream import (QwenStreamAdapter, StreamConfig, clone_cache, limit_cpu, pairs,
-                          parse_answer, storage_report, retrieval_cache)
+                          parse_answer, storage_report, retrieval_cache, rotate_raw_key)
 
 MODEL = os.environ.get('DSCACHE_TEST_PROCESSOR', '/publicdata/model/Qwen2.5-VL-7B-Instruct')
 
@@ -317,15 +318,250 @@ class NativeQwenTests(unittest.TestCase):
         self.assertEqual(a.policy.cache.get_seq_length(), prefix + 5 * n)
         self.assertEqual(a.policy.evictions, 0)
 
+    def test_latest_frame_only_is_enhanced_at_either_parity(self):
+        a = self.adapter
+        a.config.independent_recent = True
+        a.config.latest_frame_scale = 2.
+        original_encode = a._encode_video
+        image = lambda i: Image.new('RGB', (224, 168), (i, 40, 80))
+        # With one short pair, keep three query-visible frames and an
+        # optional archive lag. At startup exercise both singleton cases.
+        expected = {
+            0: [(0, 0)],
+            1: [(0, 0), (1, 1)],
+            2: [(0, 1), (2, 2)],
+            3: [(1, 2), (3, 3)],
+            4: [(2, 3), (4, 4)],
+        }
+        a.answer('Is any frame visible?', query_time=0.)
+        for i, stamps in expected.items():
+            with self.subTest(latest=i):
+                a.push_frames([(float(i), image(i))], visible_until=float(i))
+                before = [t.clone() for t in tensors(a.persistent_state())]
+                calls = []
+
+                def encode(frames, *, pixel_scale=1.):
+                    self.assertEqual([int(f[0, 0, 0]) for _, f in frames], [t for t, _ in frames])
+                    result = original_encode(frames, pixel_scale=pixel_scale)
+                    calls.append((tuple(t for t, _ in frames), pixel_scale, result[1].tolist()))
+                    return result
+
+                with patch.object(a, '_encode_video', side_effect=encode):
+                    first = a.answer('What just appeared?', query_time=float(i))
+                    self.assertEqual(first, a.answer('What just appeared?', query_time=float(i)))
+                    with self.assertRaisesRegex(ValueError, 'beyond query time'):
+                        a.answer('What just appeared?', query_time=i - .5)
+                ordinary = [(stamps[0], 1., [[1, 6, 8]])] if len(stamps) > 1 else []
+                self.assertEqual(calls, (ordinary + [(stamps[-1], 2., [[1, 12, 16]])]) * 2)
+                self.assertEqual(len(a.pending), 0)
+                self.assertLessEqual(len(a.policy.raw_recent), 4)
+                self.assertEqual(a.policy.stats(a)['newest_retained_timestamp'], float(i))
+                self.assertEqual(a.policy.stats(a)['recent_raw_frame_bytes'],
+                                 len(a.policy.raw_recent) * 224 * 168 * 3)
+                self.assertEqual(storage_report(a.policy.state()['recent_raw_frames'])['cpu'],
+                                 len(a.policy.raw_recent) * 224 * 168 * 3)
+                self.assertEqual(len(before), len(list(tensors(a.persistent_state()))))
+                for old, new in zip(before, tensors(a.persistent_state())):
+                    torch.testing.assert_close(old, new, rtol=0, atol=0)
+
+        self.assertEqual(a.policy.long_times, [(0., 1.)])
+        with self.assertRaisesRegex(ValueError, 'future frame'):
+            a.push_frames([(5., image(5))], visible_until=4.5)
+        with self.assertRaisesRegex(ValueError, 'finite'):
+            a.answer('When?', query_time=float('nan'))
+        self.assertEqual(a.frames_seen, 5)
+        a.reset()
+        a.push_frames([(0., Image.new('RGB', (56, 84)))])
+        blocks = a.policy._raw_query_blocks(a)
+        self.assertEqual(blocks[0][-1].tolist(), [[1, 6, 4]])  # source clamp
+
+    def test_latest_frame_budget_reserves_raw_window_and_lag(self):
+        a = self.adapter
+        a.config.independent_recent = True
+        a.config.latest_frame_scale = 2.
+        a.config.continuous_mrope = True
+        a.reset()
+        frame_bytes = 112 * 112 * 3
+        prefix = 2 * a.video_origin * a.policy.kv_bytes_per_token
+        metadata = a.config.budget_metadata_reserve_bytes
+        per_pair = 16 * a.policy.kv_bytes_per_token + 192
+        a.config.total_budget_bytes = prefix + 4 * frame_bytes + metadata + 2 * per_pair
+        for i in range(10):
+            a.push_frames([(float(i), Image.new('RGB', (112, 112)))])
+        self.assertEqual(a.policy.capacity, 2)
+        self.assertEqual(a.policy.budget_details['decoded_frame_reserve_bytes'], 4 * frame_bytes)
+        self.assertEqual(a.policy.stats(a)['recent_raw_frame_bytes'], 4 * frame_bytes)
+        self.assertIsNone(a.report()['budget_violation'])
+
     def test_history_read_config_validation(self):
         default = StreamConfig()
         self.assertFalse(default.independent_recent)
         self.assertEqual(default.history_read_stride, 1)
         self.assertIsNone(default.history_read_window_pairs)
+        self.assertEqual(default.latest_frame_scale, 1.)
+        self.assertFalse(default.continuous_mrope)
         for invalid in ({'independent_recent': 'false'}, {'history_read_stride': 0},
-                        {'history_read_stride': 1.5}, {'history_read_window_pairs': -1}):
+                        {'history_read_stride': 1.5}, {'history_read_window_pairs': -1},
+                        {'latest_frame_scale': 2.}, {'continuous_mrope': True},
+                        {'latest_frame_scale': .5}, {'latest_frame_scale': float('nan')},
+                        {'latest_frame_scale': True}, {'continuous_mrope': 'true'}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 StreamConfig(**invalid)
+        StreamConfig(independent_recent=True, latest_frame_scale=2., continuous_mrope=True)
+
+    def test_continuous_positions_match_native_and_upstream_video_prompts(self):
+        import ast
+        from typing import Optional, Tuple
+
+        # Load the upstream function verbatim without importing its patch set,
+        # which targets an older Transformers API.
+        path = Path(__file__).resolve().parents[1] / 'DSCache/llava_ov/generate_qwen_op.py'
+        tree = ast.parse(path.read_text())
+        definition = next(x for x in tree.body if isinstance(x, ast.FunctionDef)
+                          and x.name == 'get_rope_index_multiple')
+        namespace = {'torch': torch, 'Optional': Optional, 'Tuple': Tuple}
+        exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), 'exec'), namespace)
+        upstream = namespace[definition.name]
+        a = self.adapter
+        model = a.model.model
+        cfg = model.config
+        prefix = torch.tensor([[10] * (a.video_origin - 1) + [cfg.vision_start_token_id]])
+
+        # A question suffix with the vision end and a generation token.
+        suffix = torch.tensor([[cfg.vision_end_token_id, 11, 12, 13, 14]])
+        for ordinary, latest, upstream_grids in (
+            ([(1, 4, 6), (2, 4, 6)], None, [(3, 4, 6)]),
+            ([(1, 4, 6), (2, 4, 6)], (1, 8, 12), [(3, 4, 6), (1, 8, 12)]),
+            ([], (1, 8, 12), [(1, 8, 12)]),
+            ([(1, 4, 6)], (1, 4, 6), [(1, 4, 6), (1, 4, 6)]),
+        ):
+            with self.subTest(ordinary=ordinary, latest=latest):
+                positions, text_start = a.continuous_positions(ordinary, latest)
+                pads = torch.full((1, positions.shape[-1] - a.video_origin), cfg.video_token_id)
+                prompt = torch.cat((prefix, pads, suffix), dim=1)
+                grid = torch.tensor(upstream_grids)
+                expected, delta = upstream(model, prompt, video_grid_thw=grid)
+                if len(upstream_grids) == 1:
+                    native, native_delta = model.get_rope_index(prompt, video_grid_thw=grid)
+                    torch.testing.assert_close(expected, native, rtol=0, atol=0)
+                    torch.testing.assert_close(delta, native_delta, rtol=0, atol=0)
+                text = torch.arange(text_start, text_start + suffix.shape[-1]).view(1, 1, -1).expand(3, 1, -1)
+                torch.testing.assert_close(torch.cat((positions, text), 2), expected, rtol=0, atol=0)
+                self.assertEqual(text_start + suffix.shape[-1], prompt.shape[-1] + int(delta.item()))
+        positions, text_start = a.continuous_positions([])
+        self.assertEqual(positions.shape[-1], a.video_origin)
+        self.assertEqual(text_start, a.video_origin)
+
+    def test_raw_key_rotation_matches_native_gqa_shapes_and_bf16(self):
+        from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import apply_multimodal_rotary_pos_emb
+        a = self.adapter
+        positions, _ = a.continuous_positions([(4, 4, 6)], (1, 8, 12))
+        positions = torch.cat((positions, positions + 3), dim=1)
+        sections = a.model.config.text_config.rope_scaling['mrope_section']
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                keys = torch.randn(2, 2, positions.shape[-1], 8, dtype=dtype)
+                queries = torch.randn(2, 8, positions.shape[-1], 8, dtype=dtype)
+                cos, sin = a.text_model.rotary_emb(keys, positions)
+                _, expected = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin, sections)
+                actual = rotate_raw_key(keys, a._mrope_factors(keys, positions))
+                self.assertEqual(actual.shape, keys.shape)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                with self.assertRaisesRegex(ValueError, 'length'):
+                    rotate_raw_key(keys[:, :, :-1], a._mrope_factors(keys, positions))
+
+    def test_raw_capture_preserves_projection_and_matches_native_prefill(self):
+        a = self.adapter
+        image = Image.new('RGB', (56, 84))
+        features, _, grid = a._prepare_pair([(0., image), (1., image)])
+        pos, _ = a.continuous_positions([tuple(grid[0].tolist())])
+        prefix = a.system_cache.get_seq_length()
+        rotated_baseline = a.forward(features, clone_cache(a.system_cache), pos[:, :, prefix:]).past_key_values
+        a.config.independent_recent = True
+        a.config.continuous_mrope = True
+        a.reset()
+        raw = a.forward_raw(features, a.system_cache, pos)
+        rotated = a.rotate_query_cache(raw, pos)
+        layer = a.text_model.layers[0]
+        projection = layer.self_attn.k_proj(layer.input_layernorm(features)).unsqueeze(1)
+        torch.testing.assert_close(pairs(raw)[0][0][:, :, prefix:], projection, rtol=0, atol=0)
+        self.assertFalse(torch.equal(pairs(raw)[0][0], pairs(rotated)[0][0]))
+        for (k, v), (ref_k, ref_v) in zip(pairs(rotated), pairs(rotated_baseline)):
+            torch.testing.assert_close(k, ref_k, rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(v, ref_v, rtol=1e-5, atol=1e-6)
+
+    def test_continuous_query_repositions_selected_history_and_latest_without_writes(self):
+        a = self.adapter
+        a.config.independent_recent = True
+        a.config.continuous_mrope = True
+        a.config.latest_frame_scale = 2.
+        a.config.long_pairs = 3
+        a.config.history_read_stride = 2
+        a.model.generation_config.eos_token_id = []
+        a.reset()
+        for i in range(14):
+            a.push_frames([(float(3 * i), Image.new('RGB', (224, 168), (17 * i, 40, 80)))])
+        self.assertEqual(a.policy.evictions, 2)
+        self.assertEqual(a.policy.long_times, [(12., 15.), (18., 21.), (24., 27.)])
+        self.assertEqual(list(a.policy._history_read_indices()), [1])
+        prefix = a.system_cache.get_seq_length()
+        n = a.policy.tokens_per_pair
+        raw_state = [t.clone() for t in tensors(a.persistent_state())]
+        blocks = a.policy._raw_query_blocks(a)
+        ordinary, latest = (tuple(block[2][0].tolist()) for block in blocks)
+        feats = torch.cat([block[0] for block in blocks], dim=1)
+        local, _ = a.continuous_positions([ordinary], latest)
+        effective, expected_text_start = a.continuous_positions([ordinary, ordinary], latest)
+        self.assertNotEqual(expected_text_start, a.next_position)
+        recent_raw = a.forward_raw(feats, a.system_cache, local)
+        cache, text_start = a.policy.query_context(a)
+        self.assertEqual(cache.get_seq_length(), prefix + n + feats.shape[1])
+        self.assertEqual(text_start, expected_text_start)
+        for (actual_k, actual_v), (past_k, past_v), (recent_k, recent_v) in zip(
+                pairs(cache), pairs(a.policy.cache), pairs(recent_raw)):
+            expected_k = torch.cat((recent_k[:, :, :prefix], past_k[:, :, prefix + n:prefix + 2*n],
+                                    recent_k[:, :, prefix:]), 2)
+            expected_k = rotate_raw_key(expected_k, a._mrope_factors(expected_k, effective))
+            expected_v = torch.cat((recent_v[:, :, :prefix], past_v[:, :, prefix + n:prefix + 2*n],
+                                    recent_v[:, :, prefix:]), 2)
+            torch.testing.assert_close(actual_k, expected_k, rtol=0, atol=0)
+            torch.testing.assert_close(actual_v, expected_v, rtol=0, atol=0)
+        with patch.object(a, 'forward', wraps=a.forward) as forward:
+            answer = a.answer('Which object is visible?', query_time=39.)
+        question, first, second = [call.args[2] for call in forward.call_args_list[-3:]]
+        self.assertEqual(int(question[0, 0, 0]), text_start)
+        self.assertEqual(a.last_answer['latest_frame'],
+                         {'pts': 39., 'scale': 2., 'grid_thw': latest,
+                          'visual_tokens': blocks[-1][0].shape[1]})
+        self.assertEqual(a.last_answer['continuous_mrope'],
+                         {'text_start': text_start, 'history_groups': 1,
+                          'ordinary_recent_groups': ordinary[0], 'separate_tail_grid_thw': latest})
+        self.assertTrue((first == text_start + question.shape[-1]).all())
+        self.assertTrue((second == first + 1).all())
+        with patch.object(a.output_head, 'forward', side_effect=RuntimeError('test decoder failure')):
+            with self.assertRaisesRegex(RuntimeError, 'test decoder failure'):
+                a.answer('Which object is visible?', query_time=39.)
+        self.assertIsNone(a.temporary_state()['active_query_kv'])
+        self.assertEqual(answer, a.answer('Which object is visible?', query_time=39.))
+        self.assertEqual(len(raw_state), len(list(tensors(a.persistent_state()))))
+        for before, after in zip(raw_state, tensors(a.persistent_state())):
+            torch.testing.assert_close(before, after, rtol=0, atol=0)
+
+    def test_continuous_can_be_used_without_latest_frame_bonus(self):
+        a = self.adapter
+        a.config.independent_recent = True
+        a.config.continuous_mrope = True
+        a.reset()
+        for i in range(5):
+            a.push_frames([(float(2 * i), Image.new('RGB', (56, 84)))])
+        self.assertEqual(a.policy.long_grids, [(1, 6, 4)])
+        self.assertEqual(len(a.pending), 1)
+        cache, text_start = a.policy.query_context(a)
+        _, expected_start = a.continuous_positions([(1, 6, 4), (1, 6, 4)], (1, 6, 4))
+        self.assertEqual(text_start, expected_start)
+        self.assertEqual(cache.get_seq_length(), a.video_origin + 18)
+        a.answer('Which object is visible?', query_time=8.)
+        self.assertEqual([x[0] for x in a.pending], [8.])
 
     def test_accounting_releases_references_without_gc(self):
         import weakref,gc
